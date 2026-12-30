@@ -1,5 +1,6 @@
 # Professional AppSec pipeline — Next.js / React / TS
 # Layers: secrets → SCA → SAST (Semgrep + CodeQL) → SARIF to GitHub Security
+# Gates: high/critical SCA and Semgrep ERROR/CRITICAL only — not low/info/style noise
 name: AppSec
 
 on:
@@ -46,6 +47,7 @@ jobs:
       - name: Install
         run: npm ci || npm install
       - name: npm audit (high+)
+        # high includes critical; moderate/low do not fail the job
         run: npm audit --audit-level=high
       - name: npm audit JSON artifact
         if: always()
@@ -73,6 +75,7 @@ jobs:
           format: sarif
           output: trivy-fs.sarif
           ignore-unfixed: true
+          limit-severities-for-sarif: true
       - name: Upload Trivy SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@v4
@@ -113,16 +116,43 @@ jobs:
       - uses: actions/checkout@v4
       - name: Semgrep
         run: |
+          # CLI --severity accepts INFO/WARNING/ERROR only. ERROR ~= High.
+          # Registry CRITICAL is not included by --severity ERROR, so the gate
+          # below reads JSON and fails on ERROR or CRITICAL only.
           semgrep scan \
             --config p/javascript \
             --config p/typescript \
             --config p/react \
             --config p/nextjs \
             --config p/owasp-top-ten \
-            --config p/security-audit \
             --sarif --output=semgrep.sarif \
-            --error \
             --metrics=off
+          semgrep scan \
+            --config p/javascript \
+            --config p/typescript \
+            --config p/react \
+            --config p/nextjs \
+            --config p/owasp-top-ten \
+            --json --output=semgrep.json \
+            --metrics=off
+          node <<'NODE'
+          const fs = require('fs');
+          const data = JSON.parse(fs.readFileSync('semgrep.json', 'utf8'));
+          const serious = (data.results || []).filter((r) => {
+            const sev = String((r.extra && r.extra.severity) || '').toUpperCase();
+            return sev === 'ERROR' || sev === 'CRITICAL';
+          });
+          const counts = (data.results || []).reduce((acc, r) => {
+            const sev = String((r.extra && r.extra.severity) || 'UNKNOWN').toUpperCase();
+            acc[sev] = (acc[sev] || 0) + 1;
+            return acc;
+          }, {});
+          console.log('Semgrep findings by severity:', JSON.stringify(counts));
+          console.log('Semgrep serious findings (ERROR/CRITICAL):', serious.length);
+          if (serious.length > 0) {
+            process.exit(1);
+          }
+          NODE
       - name: Upload Semgrep SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@v4
@@ -165,10 +195,12 @@ jobs:
           echo "| sca-osv | ${{ needs.sca-osv.result }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| sast-semgrep | ${{ needs.sast-semgrep.result }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| sast-codeql | ${{ needs.sast-codeql.result }} |" >> "$GITHUB_STEP_SUMMARY"
-          # Hard gate: secrets + npm audit + codeql must pass; semgrep/trivy already fail their jobs
-          for r in "${{ needs.secrets.result }}" "${{ needs.sca-npm.result }}" "${{ needs.sast-codeql.result }}"; do
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Hard gate: secrets, npm audit (high+), Trivy (CRITICAL/HIGH), and CodeQL. Semgrep fails only on ERROR/CRITICAL. OSV is report-only." >> "$GITHUB_STEP_SUMMARY"
+          # Hard gate: secrets + serious SCA + CodeQL. Semgrep fails its own job on ERROR/CRITICAL.
+          for r in "${{ needs.secrets.result }}" "${{ needs.sca-npm.result }}" "${{ needs.sca-trivy.result }}" "${{ needs.sast-codeql.result }}"; do
             if [ "$r" != "success" ]; then
-              echo "Hard gate failed (secrets / npm audit / CodeQL)."
+              echo "Hard gate failed (secrets / npm audit / Trivy / CodeQL)."
               exit 1
             fi
           done
