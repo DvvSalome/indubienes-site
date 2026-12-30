@@ -135,24 +135,27 @@ jobs:
             --config p/owasp-top-ten \
             --json --output=semgrep.json \
             --metrics=off
-          node <<'NODE'
-          const fs = require('fs');
-          const data = JSON.parse(fs.readFileSync('semgrep.json', 'utf8'));
-          const serious = (data.results || []).filter((r) => {
-            const sev = String((r.extra && r.extra.severity) || '').toUpperCase();
-            return sev === 'ERROR' || sev === 'CRITICAL';
-          });
-          const counts = (data.results || []).reduce((acc, r) => {
-            const sev = String((r.extra && r.extra.severity) || 'UNKNOWN').toUpperCase();
-            acc[sev] = (acc[sev] || 0) + 1;
-            return acc;
-          }, {});
-          console.log('Semgrep findings by severity:', JSON.stringify(counts));
-          console.log('Semgrep serious findings (ERROR/CRITICAL):', serious.length);
-          if (serious.length > 0) {
-            process.exit(1);
-          }
-          NODE
+          python3 - <<'PY'
+          import json
+          from collections import Counter
+
+          with open("semgrep.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          results = data.get("results") or []
+          counts = Counter(
+              str((r.get("extra") or {}).get("severity") or "UNKNOWN").upper()
+              for r in results
+          )
+          serious = [
+              r for r in results
+              if str((r.get("extra") or {}).get("severity") or "").upper()
+              in {"ERROR", "CRITICAL"}
+          ]
+          print("Semgrep findings by severity:", dict(counts))
+          print("Semgrep serious findings (ERROR/CRITICAL):", len(serious))
+          raise SystemExit(1 if serious else 0)
+          PY
       - name: Upload Semgrep SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@v4
